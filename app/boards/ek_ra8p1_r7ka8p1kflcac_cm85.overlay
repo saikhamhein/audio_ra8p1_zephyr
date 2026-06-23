@@ -1,0 +1,92 @@
+#include <zephyr/dt-bindings/pwm/pwm.h>
+
+/ {
+	aliases {
+		i2s-codec-tx = &i2s0;
+	};
+};
+
+&pll2 {
+	clocks = <&xtal>;
+	div = <1>;
+	mul = <64 0>;
+
+	pll2p {
+		div = <5>;
+		freq = <307200000>;
+	};
+
+	pll2q {
+		div = <3>;
+		freq = <512000000>;
+	};
+
+	pll2r {
+		div = <5>;
+		freq = <307200000>;
+	};
+};
+
+&gptclk {
+	clocks = <&pll2p>;
+	div = <1>;
+};
+
+&pinctrl {
+	ssie0_default: ssie0_default {
+		group1 {
+			/* DA7212: BCLK=P403, WCLK=P404, DATIN=P405, DATOUT=P406 */
+			psels = <RA_PSEL(RA_PSEL_SSIE, 4, 3)>,
+				<RA_PSEL(RA_PSEL_SSIE, 4, 4)>,
+				<RA_PSEL(RA_PSEL_SSIE, 4, 5)>,
+				<RA_PSEL(RA_PSEL_SSIE, 4, 6)>;
+			drive-strength = "high";
+		};
+	};
+
+	pwm2_default: pwm2_default {
+		group1 {
+			/* DA7212 MCLK: PD06 */
+			psels = <RA_PSEL(RA_PSEL_GPT1, 13, 6)>;
+			drive-strength = "high";
+		};
+	};
+};
+
+&i2s0 {
+	pinctrl-0 = <&ssie0_default>;
+	pinctrl-names = "default";
+	interrupts = <93 12>, <94 12>, <95 12>;
+	interrupt-names = "ssi_txi", "ssi_rxi", "ssi_if";
+	clocks = <&pclkb MSTPC 8>, <&ssi_audio_clock 0>;
+	clock-names = "pclk", "audio-clock";
+	status = "okay";
+};
+
+&pwm2 {
+	pinctrl-0 = <&pwm2_default>;
+	pinctrl-names = "default";
+	interrupts = <91 12>, <92 12>;
+	interrupt-names = "gtioca", "overflow";
+	status = "okay";
+
+	ssi_audio_clock: pwmclock {
+		compatible = "pwm-clock";
+		status = "okay";
+		#clock-cells = <1>;
+		clock-frequency = <12288000>;
+		pwms = <&pwm2 0 PWM_HZ(12288000) PWM_POLARITY_NORMAL>;
+	};
+};
+
+&iic1 {
+	clock-frequency = <100000>;
+
+	audio_codec: da7212@1a {
+		compatible = "dlg,da7212";
+		reg = <0x1a>;
+		clock-source = "MCLK";
+		clocks = <&ssi_audio_clock 0>;
+		clock-names = "mclk";
+	};
+};
