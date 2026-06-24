@@ -36,6 +36,8 @@ west flash -r jlink
 
 The board's Zephyr runner config uses J-Link device `R7KA8P1KF_CPU0` for CM85 and `R7KA8P1KF_CPU1` for CM33.
 
+The J-Link runner may report a final `Writing target memory failed` after erase, program, and verify have already succeeded. This post-verify error has no impact on the flashed image and can be ignored when the log shows successful verify.
+
 ## Audio Bring-Up Notes
 
 See [doc/audio_bringup_notes.md](doc/audio_bringup_notes.md) for EK-RA8P1 DA7212 clock, I2S, codec, and output-path bring-up notes.

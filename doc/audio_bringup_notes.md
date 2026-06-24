@@ -1,17 +1,12 @@
 # EK-RA8P1 DA7212 Audio Bring-Up Notes
 
-These notes capture the working Zephyr configuration for playing a 1 kHz tone on the Renesas EK-RA8P1 EVK with the on-board DA7212 codec.
+These notes capture the working Zephyr configuration for playing a finite 1 kHz startup tone on the Renesas EK-RA8P1 EVK with the on-board DA7212 codec.
 
 ## Goal
 
-Generate a 1 kHz audio tone from Zephyr to verify the complete clock, I2S, codec, and analog output path.
+Generate a 1 kHz startup audio tone from Zephyr to verify the complete clock, I2S, codec, and analog output path without leaving playback running indefinitely.
 
-The current app does two checks at boot:
-
-1. Enables the DA7212 internal tone generator for 5 seconds.
-2. Stops the internal tone and starts a generated 1 kHz stereo I2S stream from the RA8P1 SSIE peripheral.
-
-This split is useful because the internal tone validates the codec analog path without depending on the MCU I2S data stream.
+The current app plays a generated 1 kHz stereo I2S startup tone from the RA8P1 SSIE peripheral for about 3 seconds at boot, then drops the I2S TX stream so audio output stops after startup.
 
 ## Hardware Connections
 
@@ -110,7 +105,7 @@ The app configures the codec as I2S target/slave and RA SSIE as I2S controller/m
 - Channels: 2
 - Frame rate: 16 kHz
 
-The generated sine table has 16 samples per cycle at 16 kHz, giving exactly 1 kHz.
+The generated sine table has 16 samples per cycle at 16 kHz, giving exactly 1 kHz. Playback uses the original continuous I2S queueing pattern, bounded by elapsed time so it stops after the startup window.
 
 ## Bring-Up Checklist
 
@@ -121,7 +116,7 @@ The generated sine table has 16 samples per cycle at 16 kHz, giving exactly 1 kH
 5. Verify DATIN/P405 is connected and toggling during I2S playback.
 6. Confirm `PLL_STATUS = 0x0c` and `SYSTEM_ACTIVE = 0x01` after codec setup.
 7. Confirm `LINE_CTRL = 0xa8` for the working output path.
-8. Use the first 5 seconds of DA7212 internal tone to isolate codec analog output from MCU I2S data issues.
+8. Confirm the startup tone plays once at boot for about 3 seconds and then stops.
 
 ## Known Tooling Notes
 
@@ -139,4 +134,4 @@ Flash:
 PATH=/home/sai/miniconda3/envs/zephyr-ra8p1/bin:$PATH ZEPHYR_TOOLCHAIN_VARIANT=gnuarmemb GNUARMEMB_TOOLCHAIN_PATH=/usr west flash -r jlink
 ```
 
-The J-Link flash runner may report a final `Writing target memory failed` after erase/program/verify already succeeded. Treat the image as flashed if the log shows flash erase, program, and verify all completed successfully.
+The J-Link flash runner may report a final `Writing target memory failed` after erase/program/verify already succeeded. This post-verify error has no impact on the flashed image and can be ignored if the log shows flash erase, program, and verify all completed successfully.

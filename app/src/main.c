@@ -32,20 +32,10 @@
 #define DA7212_LINE_CTRL 0x6d
 #define DA7212_MIXOUT_L_CTRL 0x6e
 #define DA7212_MIXOUT_R_CTRL 0x6f
-#define DA7212_TONE_GEN_CFG1 0xb4
-#define DA7212_TONE_GEN_CFG2 0xb5
-#define DA7212_TONE_GEN_CYCLES 0xb6
-#define DA7212_TONE_GEN_FREQ1_L 0xb7
-#define DA7212_TONE_GEN_FREQ1_U 0xb8
-#define DA7212_TONE_GEN_FREQ2_L 0xb9
-#define DA7212_TONE_GEN_FREQ2_U 0xba
-#define DA7212_TONE_GEN_ON_PER 0xbb
-#define DA7212_TONE_GEN_OFF_PER 0xbc
 #define DA7212_SYSTEM_STATUS 0xe0
 #define DA7212_SYSTEM_ACTIVE 0xfd
 
 #define SAMPLE_RATE_HZ 16000U
-#define TONE_HZ 1000U
 #define CHANNELS 2U
 #define BITS_PER_SAMPLE 16U
 #define BYTES_PER_SAMPLE (BITS_PER_SAMPLE / 8U)
@@ -53,10 +43,13 @@
 #define BLOCK_SIZE (FRAMES_PER_BLOCK * CHANNELS * BYTES_PER_SAMPLE)
 #define BLOCK_COUNT 8U
 #define I2S_TIMEOUT_MS 2000U
+#define SINE_TABLE_BITS 4U
+#define SINE_TABLE_SIZE (1U << SINE_TABLE_BITS)
+#define SINE_INDEX_SHIFT (32U - SINE_TABLE_BITS)
 
 K_MEM_SLAB_DEFINE_STATIC(tx_slab, BLOCK_SIZE, BLOCK_COUNT, 4);
 
-static const int16_t sine_1khz_16khz[] = {
+static const int16_t sine_table[SINE_TABLE_SIZE] = {
 	0, 12539, 23170, 30273, 32767, 30273, 23170, 12539,
 	0, -12539, -23170, -30273, -32767, -30273, -23170, -12539,
 };
@@ -110,11 +103,11 @@ static void da7212_dump_playback_regs(const struct device *i2c_dev)
 static void fill_tone_block(int16_t *samples, size_t frames)
 {
 	for (size_t frame = 0; frame < frames; frame++) {
-		int16_t sample = sine_1khz_16khz[tone_phase];
+		int16_t sample = sine_table[tone_phase];
 
 		samples[(frame * CHANNELS) + 0] = sample;
 		samples[(frame * CHANNELS) + 1] = sample;
-		tone_phase = (tone_phase + 1U) % ARRAY_SIZE(sine_1khz_16khz);
+		tone_phase = (tone_phase + 1U) % ARRAY_SIZE(sine_table);
 	}
 }
 
@@ -145,56 +138,6 @@ static int queue_tone_block(const struct device *i2s_dev)
 	return ret;
 }
 
-static int da7212_internal_tone_set(const struct device *i2c_dev, bool enable)
-{
-	int ret;
-
-	if (!enable) {
-		return da7212_write_direct(i2c_dev, DA7212_TONE_GEN_CFG1, 0x00);
-	}
-
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_CFG1, 0x00);
-	if (ret < 0) {
-		return ret;
-	}
-
-	/* 1 kHz at 16 kHz sample rate: 1000 / 16000 * 65536 = 0x1000. */
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_FREQ1_L, 0x00);
-	if (ret < 0) {
-		return ret;
-	}
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_FREQ1_U, 0x10);
-	if (ret < 0) {
-		return ret;
-	}
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_FREQ2_L, 0x00);
-	if (ret < 0) {
-		return ret;
-	}
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_FREQ2_U, 0x00);
-	if (ret < 0) {
-		return ret;
-	}
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_CYCLES, 0x06);
-	if (ret < 0) {
-		return ret;
-	}
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_ON_PER, 0x3f);
-	if (ret < 0) {
-		return ret;
-	}
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_OFF_PER, 0x00);
-	if (ret < 0) {
-		return ret;
-	}
-	ret = da7212_write_direct(i2c_dev, DA7212_TONE_GEN_CFG2, 0xf1);
-	if (ret < 0) {
-		return ret;
-	}
-
-	return da7212_write_direct(i2c_dev, DA7212_TONE_GEN_CFG1, 0x80);
-}
-
 int main(void)
 {
 	const struct device *const i2s_dev = DEVICE_DT_GET(I2S_CODEC_TX);
@@ -206,7 +149,7 @@ int main(void)
 	audio_property_value_t unmute = {.mute = false};
 	int ret;
 
-	printk("RA8P1 DA7212 1 kHz tone app on %s\n", CONFIG_BOARD_TARGET);
+	printk("RA8P1 DA7212 3 second startup tone app on %s\n", CONFIG_BOARD_TARGET);
 
 	if (!device_is_ready(i2s_dev)) {
 		printk("I2S device %s is not ready\n", i2s_dev->name);
@@ -279,18 +222,6 @@ int main(void)
 	printk("DA7212 playback register state after SYSTEM_ACTIVE\n");
 	da7212_dump_playback_regs(i2c_dev);
 
-	printk("Playing DA7212 internal tone for 5 seconds\n");
-	ret = da7212_internal_tone_set(i2c_dev, true);
-	if (ret < 0) {
-		return 0;
-	}
-	k_sleep(K_SECONDS(5));
-	ret = da7212_internal_tone_set(i2c_dev, false);
-	if (ret < 0) {
-		return 0;
-	}
-	printk("DA7212 internal tone stopped, starting I2S tone\n");
-
 	i2s_cfg.word_size = BITS_PER_SAMPLE;
 	i2s_cfg.channels = CHANNELS;
 	i2s_cfg.format = I2S_FMT_DATA_FORMAT_I2S;
@@ -319,10 +250,12 @@ int main(void)
 		return 0;
 	}
 
-	printk("Playing %u Hz tone at %u Hz, %u-bit stereo\n",
-	       TONE_HZ, SAMPLE_RATE_HZ, BITS_PER_SAMPLE);
+	printk("Playing startup tone at %u Hz, %u-bit stereo\n",
+	       SAMPLE_RATE_HZ, BITS_PER_SAMPLE);
 
-	while (true) {
+	int64_t stop_time = k_uptime_get() + 3000;
+
+	while (k_uptime_get() < stop_time) {
 		ret = queue_tone_block(i2s_dev);
 		if (ret < 0) {
 			(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
@@ -330,4 +263,9 @@ int main(void)
 			return 0;
 		}
 	}
+
+	(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
+	printk("Startup tone complete\n");
+
+	return 0;
 }
