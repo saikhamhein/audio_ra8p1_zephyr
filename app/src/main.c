@@ -42,8 +42,8 @@
  */
 #define I2S_FRAMES_PER_BLOCK 480U
 #define I2S_BLOCK_SIZE (I2S_FRAMES_PER_BLOCK * BYTES_PER_SLOT)
-#define I2S_BLOCK_COUNT 16
-#define I2S_USB_PREBUF 3
+#define I2S_BLOCK_COUNT 32
+#define I2S_USB_PREBUF 12
 
 #define HEADPHONES_OUT_TERMINAL_ID UAC2_ENTITY_ID(DT_NODELABEL(out_terminal))
 #define FS_SAMPLES_PER_SOF 48
@@ -156,7 +156,7 @@ struct usb_speaker_ctx {
 	bool enabled;
 	bool i2s_started;
 	bool microframes;
-	uint8_t i2s_blocks_queued;
+	uint16_t i2s_blocks_queued;
 	void *accum_block;
 	size_t accum_offset;
 };
@@ -169,19 +169,18 @@ static void uac2_terminal_update(const struct device *dev, uint8_t terminal,
 
 	ctx->microframes = microframes;
 	ctx->enabled = enabled;
-
-	/* Flush stale I2S blocks on every transition.
-	 * DROP purges the queue (sets trigger_drop=true), but the
-	 * subsequent TRIGGER_START clears it (line 704 in driver).
-	 */
-	i2s_trigger(ctx->i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
-	ctx->i2s_started = false;
-	ctx->i2s_blocks_queued = 0;
-
-	if (ctx->accum_block) {
-		k_mem_slab_free(&i2s_slab, ctx->accum_block);
-		ctx->accum_block = NULL;
-		ctx->accum_offset = 0;
+	if (!enabled) {
+		if (ctx->i2s_started) {
+			i2s_trigger(ctx->i2s_dev, I2S_DIR_TX,
+				    I2S_TRIGGER_DROP);
+			ctx->i2s_started = false;
+		}
+		ctx->i2s_blocks_queued = 0;
+		if (ctx->accum_block) {
+			k_mem_slab_free(&i2s_slab, ctx->accum_block);
+			ctx->accum_block = NULL;
+			ctx->accum_offset = 0;
+		}
 	}
 }
 
@@ -248,7 +247,6 @@ static void uac2_data_recv(const struct device *dev, uint8_t terminal,
 						  I2S_TRIGGER_START);
 				if (ret == 0) {
 					ctx->i2s_started = true;
-					printk("I2S streaming from USB\n");
 				}
 			}
 		}

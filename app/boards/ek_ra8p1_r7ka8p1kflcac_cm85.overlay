@@ -41,6 +41,7 @@
 			linked-terminal = <&out_terminal>;
 			subslot-size = <2>;
 			bit-resolution = <16>;
+			polling-period-us = <1000>;
 		};
 	};
 };
