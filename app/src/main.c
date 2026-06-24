@@ -31,28 +31,31 @@
 #define BYTES_PER_SAMPLE (BITS_PER_SAMPLE / 8U)
 #define BYTES_PER_SLOT (BYTES_PER_SAMPLE * CHANNELS)
 
-/* Startup chime I2S block sizing */
-#define CHIME_FRAMES_PER_BLOCK 960U
-#define CHIME_BLOCK_SIZE (CHIME_FRAMES_PER_BLOCK * BYTES_PER_SLOT)
-#define CHIME_BLOCK_COUNT 8U
+/*
+ * I2S block size: 480 stereo frames = 10ms = 1920 bytes.
+ * Shared between chime and USB audio — I2S configured ONCE at boot
+ * to avoid R_SSI_Close/Open clock glitch that corrupts DA7212.
+ *
+ * USB audio receives 24-byte microframes and accumulates them into
+ * these larger blocks before writing to I2S, because the RA SSIE
+ * FIFO+ISR can't sustain 125μs block turnaround.
+ */
+#define I2S_FRAMES_PER_BLOCK 480U
+#define I2S_BLOCK_SIZE (I2S_FRAMES_PER_BLOCK * BYTES_PER_SLOT)
+#define I2S_BLOCK_COUNT 16
+#define I2S_USB_PREBUF 3
 
-/* USB audio I2S block sizing — accumulate USB microframes into larger blocks */
 #define HEADPHONES_OUT_TERMINAL_ID UAC2_ENTITY_ID(DT_NODELABEL(out_terminal))
 #define FS_SAMPLES_PER_SOF 48
 #define HS_SAMPLES_PER_SOF 6
 #define MAX_SAMPLES_PER_SOF MAX(FS_SAMPLES_PER_SOF, HS_SAMPLES_PER_SOF)
 #define USB_RECV_SIZE ((MAX_SAMPLES_PER_SOF + 1) * BYTES_PER_SLOT)
-#define I2S_USB_FRAMES_PER_BLOCK 480U
-#define I2S_USB_BLOCK_SIZE (I2S_USB_FRAMES_PER_BLOCK * BYTES_PER_SLOT)
-#define I2S_USB_BLOCK_COUNT 16
 #define USB_RECV_COUNT 16
 
-K_MEM_SLAB_DEFINE_STATIC(chime_slab, CHIME_BLOCK_SIZE, CHIME_BLOCK_COUNT, 4);
+K_MEM_SLAB_DEFINE_STATIC(i2s_slab, I2S_BLOCK_SIZE, I2S_BLOCK_COUNT, 4);
 K_MEM_SLAB_DEFINE_STATIC(usb_recv_slab,
 			  ROUND_UP(USB_RECV_SIZE, UDC_BUF_GRANULARITY),
 			  USB_RECV_COUNT, UDC_BUF_ALIGN);
-K_MEM_SLAB_DEFINE_STATIC(i2s_usb_slab, I2S_USB_BLOCK_SIZE,
-			  I2S_USB_BLOCK_COUNT, 4);
 
 static uint32_t pcm_frame_index;
 static uint32_t upsample_phase;
@@ -68,14 +71,29 @@ static int da7212_write_direct(const struct device *i2c_dev, uint8_t reg,
 	return ret;
 }
 
+/* --- Startup chime --- */
+
 static bool startup_pcm_done(void)
 {
 	return pcm_frame_index >= STARTUP_PCM_FRAME_COUNT;
 }
 
-static void fill_startup_pcm_block(int16_t *samples, size_t frames)
+static int queue_chime_block(const struct device *i2s_dev)
 {
-	for (size_t frame = 0; frame < frames; frame++) {
+	void *block;
+	int ret;
+
+	if (startup_pcm_done()) {
+		return 0;
+	}
+	ret = k_mem_slab_alloc(&i2s_slab, &block, K_MSEC(500));
+	if (ret < 0) {
+		return ret;
+	}
+
+	int16_t *samples = block;
+
+	for (size_t f = 0; f < I2S_FRAMES_PER_BLOCK; f++) {
 		int16_t sample = 0;
 
 		if (!startup_pcm_done()) {
@@ -85,57 +103,23 @@ static void fill_startup_pcm_block(int16_t *samples, size_t frames)
 				pcm_frame_index++;
 			}
 		}
-		samples[(frame * CHANNELS) + 0] = sample;
-		samples[(frame * CHANNELS) + 1] = sample;
-	}
-}
-
-static int queue_startup_pcm_block(const struct device *i2s_dev)
-{
-	void *block;
-	int ret;
-
-	if (startup_pcm_done()) {
-		return 0;
+		samples[f * CHANNELS + 0] = sample;
+		samples[f * CHANNELS + 1] = sample;
 	}
 
-	ret = k_mem_slab_alloc(&chime_slab, &block, K_MSEC(2000));
+	ret = i2s_write(i2s_dev, block, I2S_BLOCK_SIZE);
 	if (ret < 0) {
-		return ret;
-	}
-
-	fill_startup_pcm_block(block, CHIME_FRAMES_PER_BLOCK);
-
-	ret = i2s_write(i2s_dev, block, CHIME_BLOCK_SIZE);
-	if (ret < 0) {
-		k_mem_slab_free(&chime_slab, block);
+		k_mem_slab_free(&i2s_slab, block);
 	}
 	return ret;
 }
 
 static int play_startup_chime(const struct device *i2s_dev)
 {
-	struct i2s_config cfg = {
-		.word_size = BITS_PER_SAMPLE,
-		.channels = CHANNELS,
-		.format = I2S_FMT_DATA_FORMAT_I2S,
-		.options = I2S_OPT_BIT_CLK_CONTROLLER |
-			   I2S_OPT_FRAME_CLK_CONTROLLER,
-		.frame_clk_freq = SAMPLE_RATE_HZ,
-		.mem_slab = &chime_slab,
-		.block_size = CHIME_BLOCK_SIZE,
-		.timeout = 2000,
-	};
 	int ret;
 
-	ret = i2s_configure(i2s_dev, I2S_DIR_TX, &cfg);
-	if (ret < 0) {
-		printk("I2S configure (chime) failed: %d\n", ret);
-		return ret;
-	}
-
-	for (int i = 0; i < 4; i++) {
-		ret = queue_startup_pcm_block(i2s_dev);
+	for (int i = 0; i < 4 && !startup_pcm_done(); i++) {
+		ret = queue_chime_block(i2s_dev);
 		if (ret < 0) {
 			return ret;
 		}
@@ -145,11 +129,10 @@ static int play_startup_chime(const struct device *i2s_dev)
 	if (ret < 0) {
 		return ret;
 	}
-
 	printk("Playing startup chime\n");
 
 	while (!startup_pcm_done()) {
-		ret = queue_startup_pcm_block(i2s_dev);
+		ret = queue_chime_block(i2s_dev);
 		if (ret < 0) {
 			(void)i2s_trigger(i2s_dev, I2S_DIR_TX,
 					  I2S_TRIGGER_DROP);
@@ -161,13 +144,12 @@ static int play_startup_chime(const struct device *i2s_dev)
 	if (ret < 0) {
 		(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
 	}
-	/* Wait for drain to finish before I2S can be reconfigured */
 	k_sleep(K_MSEC(500));
 	printk("Startup chime complete\n");
 	return 0;
 }
 
-/* --- USB Audio (UAC2) speaker callbacks --- */
+/* --- USB Audio (UAC2) — SYNC endpoint, accumulate into I2S blocks --- */
 
 struct usb_speaker_ctx {
 	const struct device *i2s_dev;
@@ -175,7 +157,6 @@ struct usb_speaker_ctx {
 	bool i2s_started;
 	bool microframes;
 	uint8_t i2s_blocks_queued;
-	struct feedback_ctx *fb;
 	void *accum_block;
 	size_t accum_offset;
 };
@@ -187,42 +168,30 @@ static void uac2_terminal_update(const struct device *dev, uint8_t terminal,
 	struct usb_speaker_ctx *ctx = user_data;
 
 	ctx->microframes = microframes;
+	ctx->enabled = enabled;
 
-	if (terminal == HEADPHONES_OUT_TERMINAL_ID) {
-		ctx->enabled = enabled;
-	}
+	/* Flush stale I2S blocks on every transition.
+	 * DROP purges the queue (sets trigger_drop=true), but the
+	 * subsequent TRIGGER_START clears it (line 704 in driver).
+	 */
+	i2s_trigger(ctx->i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
+	ctx->i2s_started = false;
+	ctx->i2s_blocks_queued = 0;
 
-	if (ctx->enabled) {
-		ctx->i2s_blocks_queued = 0;
-		ctx->i2s_started = false;
-		if (ctx->accum_block) {
-			k_mem_slab_free(&i2s_usb_slab, ctx->accum_block);
-			ctx->accum_block = NULL;
-			ctx->accum_offset = 0;
-		}
-		printk("USB Audio enabled\n");
-	} else {
-		if (ctx->i2s_started) {
-			i2s_trigger(ctx->i2s_dev, I2S_DIR_TX,
-				    I2S_TRIGGER_DROP);
-			ctx->i2s_started = false;
-		}
-		if (ctx->accum_block) {
-			k_mem_slab_free(&i2s_usb_slab, ctx->accum_block);
-			ctx->accum_block = NULL;
-			ctx->accum_offset = 0;
-		}
-		ctx->i2s_blocks_queued = 0;
-		printk("USB Audio disabled\n");
+	if (ctx->accum_block) {
+		k_mem_slab_free(&i2s_slab, ctx->accum_block);
+		ctx->accum_block = NULL;
+		ctx->accum_offset = 0;
 	}
 }
 
 static void *uac2_get_recv_buf(const struct device *dev, uint8_t terminal,
 			       uint16_t size, void *user_data)
 {
+	struct usb_speaker_ctx *ctx = user_data;
 	void *buf = NULL;
 
-	if (terminal == HEADPHONES_OUT_TERMINAL_ID) {
+	if (terminal == HEADPHONES_OUT_TERMINAL_ID && ctx->enabled) {
 		if (k_mem_slab_alloc(&usb_recv_slab, &buf, K_NO_WAIT) != 0) {
 			buf = NULL;
 		}
@@ -234,7 +203,7 @@ static void uac2_data_recv(const struct device *dev, uint8_t terminal,
 			    void *buf, uint16_t size, void *user_data)
 {
 	struct usb_speaker_ctx *ctx = user_data;
-	int nominal, ret;
+	int ret;
 
 	if (!ctx->enabled || !size) {
 		k_mem_slab_free(&usb_recv_slab, buf);
@@ -246,15 +215,14 @@ static void uac2_data_recv(const struct device *dev, uint8_t terminal,
 
 	while (remaining > 0) {
 		if (!ctx->accum_block) {
-			if (k_mem_slab_alloc(&i2s_usb_slab,
-					     &ctx->accum_block,
+			if (k_mem_slab_alloc(&i2s_slab, &ctx->accum_block,
 					     K_NO_WAIT) != 0) {
 				break;
 			}
 			ctx->accum_offset = 0;
 		}
 
-		size_t space = I2S_USB_BLOCK_SIZE - ctx->accum_offset;
+		size_t space = I2S_BLOCK_SIZE - ctx->accum_offset;
 		size_t copy = MIN(remaining, space);
 
 		memcpy((uint8_t *)ctx->accum_block + ctx->accum_offset,
@@ -263,12 +231,11 @@ static void uac2_data_recv(const struct device *dev, uint8_t terminal,
 		src += copy;
 		remaining -= copy;
 
-		if (ctx->accum_offset >= I2S_USB_BLOCK_SIZE) {
+		if (ctx->accum_offset >= I2S_BLOCK_SIZE) {
 			ret = i2s_write(ctx->i2s_dev, ctx->accum_block,
-					I2S_USB_BLOCK_SIZE);
+					I2S_BLOCK_SIZE);
 			if (ret < 0) {
-				k_mem_slab_free(&i2s_usb_slab,
-						ctx->accum_block);
+				k_mem_slab_free(&i2s_slab, ctx->accum_block);
 			} else {
 				ctx->i2s_blocks_queued++;
 			}
@@ -276,9 +243,8 @@ static void uac2_data_recv(const struct device *dev, uint8_t terminal,
 			ctx->accum_offset = 0;
 
 			if (!ctx->i2s_started &&
-			    ctx->i2s_blocks_queued >= 3) {
-				ret = i2s_trigger(ctx->i2s_dev,
-						  I2S_DIR_TX,
+			    ctx->i2s_blocks_queued >= I2S_USB_PREBUF) {
+				ret = i2s_trigger(ctx->i2s_dev, I2S_DIR_TX,
 						  I2S_TRIGGER_START);
 				if (ret == 0) {
 					ctx->i2s_started = true;
@@ -291,21 +257,13 @@ static void uac2_data_recv(const struct device *dev, uint8_t terminal,
 	k_mem_slab_free(&usb_recv_slab, buf);
 }
 
+static void uac2_buf_release(const struct device *dev, uint8_t terminal,
+			      void *buf, void *user_data)
+{
+}
+
 static void uac2_sof(const struct device *dev, void *user_data)
 {
-	struct usb_speaker_ctx *ctx = user_data;
-
-	if (ctx->i2s_started) {
-		feedback_process(ctx->fb);
-	}
-
-	if (!ctx->i2s_started && ctx->enabled &&
-	    ctx->i2s_blocks_queued >= 2) {
-		i2s_trigger(ctx->i2s_dev, I2S_DIR_TX, I2S_TRIGGER_START);
-		ctx->i2s_started = true;
-		feedback_start(ctx->fb, ctx->i2s_blocks_queued,
-			       ctx->microframes);
-	}
 }
 
 static struct uac2_ops usb_audio_ops = {
@@ -313,6 +271,7 @@ static struct uac2_ops usb_audio_ops = {
 	.terminal_update_cb = uac2_terminal_update,
 	.get_recv_buf = uac2_get_recv_buf,
 	.data_recv_cb = uac2_data_recv,
+	.buf_release_cb = uac2_buf_release,
 };
 
 static struct usb_speaker_ctx speaker_ctx;
@@ -325,7 +284,8 @@ int main(void)
 	const struct device *const uac2_dev =
 		DEVICE_DT_GET(DT_NODELABEL(uac2_speaker));
 	struct audio_codec_cfg codec_cfg = {0};
-	audio_property_value_t volume = {.vol = 57};
+	struct i2s_config i2s_cfg = {0};
+	audio_property_value_t volume = {.vol = 30};
 	audio_property_value_t unmute = {.mute = false};
 	struct usbd_context *usbd;
 	int ret;
@@ -347,8 +307,8 @@ int main(void)
 	codec_cfg.dai_cfg.i2s.options = I2S_OPT_FRAME_CLK_TARGET |
 					I2S_OPT_BIT_CLK_TARGET;
 	codec_cfg.dai_cfg.i2s.frame_clk_freq = SAMPLE_RATE_HZ;
-	codec_cfg.dai_cfg.i2s.mem_slab = &chime_slab;
-	codec_cfg.dai_cfg.i2s.block_size = CHIME_BLOCK_SIZE;
+	codec_cfg.dai_cfg.i2s.mem_slab = &i2s_slab;
+	codec_cfg.dai_cfg.i2s.block_size = I2S_BLOCK_SIZE;
 
 	ret = audio_codec_configure(codec_dev, &codec_cfg);
 	if (ret < 0) {
@@ -370,31 +330,29 @@ int main(void)
 	da7212_write_direct(i2c_dev, DA7212_SYSTEM_ACTIVE, 0x01);
 	k_sleep(K_MSEC(20));
 
-	/* Play startup chime */
-	play_startup_chime(i2s_dev);
+	/* Configure I2S ONCE — shared between chime and USB.
+	 * Never reconfigure to avoid BCLK/WCLK glitch to DA7212.
+	 */
+	i2s_cfg.word_size = BITS_PER_SAMPLE;
+	i2s_cfg.channels = CHANNELS;
+	i2s_cfg.format = I2S_FMT_DATA_FORMAT_I2S;
+	i2s_cfg.options = I2S_OPT_BIT_CLK_CONTROLLER |
+			  I2S_OPT_FRAME_CLK_CONTROLLER;
+	i2s_cfg.frame_clk_freq = SAMPLE_RATE_HZ;
+	i2s_cfg.mem_slab = &i2s_slab;
+	i2s_cfg.block_size = I2S_BLOCK_SIZE;
+	i2s_cfg.timeout = 0;
 
-	/* Reconfigure I2S for USB audio block sizes */
-	struct i2s_config usb_i2s_cfg = {
-		.word_size = BITS_PER_SAMPLE,
-		.channels = CHANNELS,
-		.format = I2S_FMT_DATA_FORMAT_I2S,
-		.options = I2S_OPT_BIT_CLK_CONTROLLER |
-			   I2S_OPT_FRAME_CLK_CONTROLLER,
-		.frame_clk_freq = SAMPLE_RATE_HZ,
-		.mem_slab = &i2s_usb_slab,
-		.block_size = I2S_USB_BLOCK_SIZE,
-		.timeout = 0,
-	};
-
-	ret = i2s_configure(i2s_dev, I2S_DIR_TX, &usb_i2s_cfg);
+	ret = i2s_configure(i2s_dev, I2S_DIR_TX, &i2s_cfg);
 	if (ret < 0) {
-		printk("I2S configure (USB) failed: %d\n", ret);
+		printk("I2S configure failed: %d\n", ret);
 		return 0;
 	}
 
+	play_startup_chime(i2s_dev);
+
 	/* Set up USB Audio */
 	speaker_ctx.i2s_dev = i2s_dev;
-	speaker_ctx.fb = feedback_init();
 
 	usbd_uac2_set_ops(uac2_dev, &usb_audio_ops, &speaker_ctx);
 
