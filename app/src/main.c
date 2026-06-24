@@ -290,6 +290,7 @@ int main(void)
 
 	printk("RA8P1 DA7212 USB Audio Speaker on %s\n", CONFIG_BOARD_TARGET);
 
+
 	if (!device_is_ready(i2s_dev) || !device_is_ready(codec_dev) ||
 	    !device_is_ready(i2c_dev)) {
 		printk("Device not ready\n");
@@ -347,7 +348,51 @@ int main(void)
 		return 0;
 	}
 
-	play_startup_chime(i2s_dev);
+	/* Play continuous 1kHz sine for scope measurement.
+	 * 48 samples per period at 48kHz = 1kHz.
+	 */
+	{
+		static const int16_t sine48[48] = {
+			     0,   2088,   4141,   6122,   7999,   9740,
+			 11313,  12693,  13856,  14782,  15454,  15863,
+			 16000,  15863,  15454,  14782,  13856,  12693,
+			 11313,   9740,   7999,   6122,   4141,   2088,
+			     0,  -2088,  -4141,  -6122,  -7999,  -9740,
+			-11313, -12693, -13856, -14782, -15454, -15863,
+			-16000, -15863, -15454, -14782, -13856, -12693,
+			-11313,  -9740,  -8000,  -6122,  -4141,  -2088,
+		};
+		static uint32_t phase;
+		bool started = false;
+
+		printk("Playing 1kHz sine loop — measure on scope\n");
+		while (1) {
+			void *block;
+
+			ret = k_mem_slab_alloc(&i2s_slab, &block, K_FOREVER);
+			int16_t *samples = block;
+
+			for (size_t f = 0; f < I2S_FRAMES_PER_BLOCK; f++) {
+				int16_t s = sine48[phase % 48];
+
+				samples[f * CHANNELS + 0] = s;
+				samples[f * CHANNELS + 1] = s;
+				phase++;
+			}
+
+			i2s_write(i2s_dev, block, I2S_BLOCK_SIZE);
+
+			if (!started) {
+				static int queued;
+
+				if (++queued >= 4) {
+					i2s_trigger(i2s_dev, I2S_DIR_TX,
+						    I2S_TRIGGER_START);
+					started = true;
+				}
+			}
+		}
+	}
 
 	/* Set up USB Audio */
 	speaker_ctx.i2s_dev = i2s_dev;

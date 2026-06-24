@@ -46,6 +46,11 @@
 	};
 };
 
+/* PLL2 VCO = 24MHz/1 * 64 = 1536MHz.
+ * BSP applies PLL2P div=6 (register bug), giving PLL2P = 256MHz.
+ * GPTCLK = 256MHz/1. PWM period 21 → MCLK = 256/21 ≈ 12.19MHz.
+ * SSI div=8 → BCLK ≈ 1.524MHz → fs ≈ 47619Hz (0.8% off 48kHz).
+ */
 &pll2 {
 	clocks = <&xtal>;
 	div = <1>;
@@ -53,7 +58,7 @@
 
 	pll2p {
 		div = <5>;
-		freq = <307200000>;
+		freq = <256000000>;
 	};
 
 	pll2q {
@@ -114,8 +119,8 @@
 		compatible = "pwm-clock";
 		status = "okay";
 		#clock-cells = <1>;
-		clock-frequency = <12288000>;
-		pwms = <&pwm2 0 PWM_HZ(12288000) PWM_POLARITY_NORMAL>;
+		clock-frequency = <12190476>;
+		pwms = <&pwm2 0 PWM_HZ(12190476) PWM_POLARITY_NORMAL>;
 	};
 };
 
