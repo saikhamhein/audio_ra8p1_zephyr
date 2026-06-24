@@ -5,6 +5,7 @@
 #include <zephyr/sys/printk.h>
 #include <string.h>
 #include <errno.h>
+#include "startup_pcm.h"
 
 #define I2S_CODEC_TX DT_ALIAS(i2s_codec_tx)
 #define AUDIO_CODEC DT_NODELABEL(audio_codec)
@@ -43,18 +44,10 @@
 #define BLOCK_SIZE (FRAMES_PER_BLOCK * CHANNELS * BYTES_PER_SAMPLE)
 #define BLOCK_COUNT 8U
 #define I2S_TIMEOUT_MS 2000U
-#define SINE_TABLE_BITS 4U
-#define SINE_TABLE_SIZE (1U << SINE_TABLE_BITS)
-#define SINE_INDEX_SHIFT (32U - SINE_TABLE_BITS)
 
 K_MEM_SLAB_DEFINE_STATIC(tx_slab, BLOCK_SIZE, BLOCK_COUNT, 4);
 
-static const int16_t sine_table[SINE_TABLE_SIZE] = {
-	0, 12539, 23170, 30273, 32767, 30273, 23170, 12539,
-	0, -12539, -23170, -30273, -32767, -30273, -23170, -12539,
-};
-
-static uint32_t tone_phase;
+static uint32_t pcm_frame_index;
 
 static int da7212_write_direct(const struct device *i2c_dev, uint8_t reg, uint8_t val)
 {
@@ -100,21 +93,33 @@ static void da7212_dump_playback_regs(const struct device *i2c_dev)
 	da7212_dump_reg(i2c_dev, DA7212_SYSTEM_ACTIVE, "SYSTEM_ACTIVE");
 }
 
-static void fill_tone_block(int16_t *samples, size_t frames)
+static bool startup_pcm_done(void)
+{
+	return pcm_frame_index >= STARTUP_PCM_FRAME_COUNT;
+}
+
+static void fill_startup_pcm_block(int16_t *samples, size_t frames)
 {
 	for (size_t frame = 0; frame < frames; frame++) {
-		int16_t sample = sine_table[tone_phase];
+		int16_t sample = 0;
+
+		if (!startup_pcm_done()) {
+			sample = startup_pcm[pcm_frame_index++];
+		}
 
 		samples[(frame * CHANNELS) + 0] = sample;
 		samples[(frame * CHANNELS) + 1] = sample;
-		tone_phase = (tone_phase + 1U) % ARRAY_SIZE(sine_table);
 	}
 }
 
-static int queue_tone_block(const struct device *i2s_dev)
+static int queue_startup_pcm_block(const struct device *i2s_dev)
 {
 	void *block;
 	int ret;
+
+	if (startup_pcm_done()) {
+		return 0;
+	}
 
 	ret = k_mem_slab_alloc(&tx_slab, &block, K_MSEC(I2S_TIMEOUT_MS));
 	if (ret < 0) {
@@ -122,7 +127,7 @@ static int queue_tone_block(const struct device *i2s_dev)
 		return ret;
 	}
 
-	fill_tone_block(block, FRAMES_PER_BLOCK);
+	fill_startup_pcm_block(block, FRAMES_PER_BLOCK);
 
 	ret = i2s_write(i2s_dev, block, BLOCK_SIZE);
 	if (ret == -ENOMSG) {
@@ -145,11 +150,11 @@ int main(void)
 	const struct device *const i2c_dev = DEVICE_DT_GET(AUDIO_I2C);
 	struct audio_codec_cfg codec_cfg = {0};
 	struct i2s_config i2s_cfg = {0};
-	audio_property_value_t volume = {.vol = 63};
+	audio_property_value_t volume = {.vol = 48};
 	audio_property_value_t unmute = {.mute = false};
 	int ret;
 
-	printk("RA8P1 DA7212 3 second startup tone app on %s\n", CONFIG_BOARD_TARGET);
+	printk("RA8P1 DA7212 startup PCM chime app on %s\n", CONFIG_BOARD_TARGET);
 
 	if (!device_is_ready(i2s_dev)) {
 		printk("I2S device %s is not ready\n", i2s_dev->name);
@@ -238,7 +243,7 @@ int main(void)
 	}
 
 	for (int i = 0; i < 4; i++) {
-		ret = queue_tone_block(i2s_dev);
+		ret = queue_startup_pcm_block(i2s_dev);
 		if (ret < 0) {
 			return 0;
 		}
@@ -250,13 +255,11 @@ int main(void)
 		return 0;
 	}
 
-	printk("Playing startup tone at %u Hz, %u-bit stereo\n",
+	printk("Playing startup PCM chime at %u Hz, %u-bit stereo\n",
 	       SAMPLE_RATE_HZ, BITS_PER_SAMPLE);
 
-	int64_t stop_time = k_uptime_get() + 3000;
-
-	while (k_uptime_get() < stop_time) {
-		ret = queue_tone_block(i2s_dev);
+	while (!startup_pcm_done()) {
+		ret = queue_startup_pcm_block(i2s_dev);
 		if (ret < 0) {
 			(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
 			k_sleep(K_SECONDS(1));
@@ -264,8 +267,12 @@ int main(void)
 		}
 	}
 
-	(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
-	printk("Startup tone complete\n");
+	ret = i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DRAIN);
+	if (ret < 0) {
+		printk("I2S drain failed: %d\n", ret);
+		(void)i2s_trigger(i2s_dev, I2S_DIR_TX, I2S_TRIGGER_DROP);
+	}
+	printk("Startup PCM chime complete\n");
 
 	return 0;
 }

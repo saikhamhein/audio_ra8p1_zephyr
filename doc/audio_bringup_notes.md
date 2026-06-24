@@ -1,12 +1,12 @@
 # EK-RA8P1 DA7212 Audio Bring-Up Notes
 
-These notes capture the working Zephyr configuration for playing a finite 1 kHz startup tone on the Renesas EK-RA8P1 EVK with the on-board DA7212 codec.
+These notes capture the working Zephyr configuration for playing a finite embedded PCM startup chime on the Renesas EK-RA8P1 EVK with the on-board DA7212 codec.
 
 ## Goal
 
-Generate a 1 kHz startup audio tone from Zephyr to verify the complete clock, I2S, codec, and analog output path without leaving playback running indefinitely.
+Generate a short embedded PCM startup chime from Zephyr to verify the complete clock, I2S, codec, and analog output path without leaving playback running indefinitely.
 
-The current app plays a generated 1 kHz stereo I2S startup tone from the RA8P1 SSIE peripheral for about 3 seconds at boot, then drops the I2S TX stream so audio output stops after startup.
+The current app plays a flash-resident mono 16-bit PCM chime through the stereo I2S path at boot, then drains the I2S TX stream so audio output stops after the clip completes without truncating the queued tail. The clip is about 1.35 seconds long and uses lower musical tones instead of the harsher 1 kHz test tone.
 
 ## Hardware Connections
 
@@ -105,7 +105,7 @@ The app configures the codec as I2S target/slave and RA SSIE as I2S controller/m
 - Channels: 2
 - Frame rate: 16 kHz
 
-The generated sine table has 16 samples per cycle at 16 kHz, giving exactly 1 kHz. Playback uses the original continuous I2S queueing pattern, bounded by elapsed time so it stops after the startup window.
+The startup audio is stored in `app/src/startup_pcm.h` as 16 kHz signed 16-bit mono PCM and copied to both I2S channels during playback. The PCM clip uses smooth attack/decay fades to avoid startup and end clicks.
 
 ## Bring-Up Checklist
 
@@ -116,7 +116,7 @@ The generated sine table has 16 samples per cycle at 16 kHz, giving exactly 1 kH
 5. Verify DATIN/P405 is connected and toggling during I2S playback.
 6. Confirm `PLL_STATUS = 0x0c` and `SYSTEM_ACTIVE = 0x01` after codec setup.
 7. Confirm `LINE_CTRL = 0xa8` for the working output path.
-8. Confirm the startup tone plays once at boot for about 3 seconds and then stops.
+8. Confirm the startup PCM chime plays once at boot and then stops.
 
 ## Known Tooling Notes
 
