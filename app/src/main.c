@@ -36,11 +36,12 @@
 #define DA7212_SYSTEM_STATUS 0xe0
 #define DA7212_SYSTEM_ACTIVE 0xfd
 
-#define SAMPLE_RATE_HZ 16000U
+#define SAMPLE_RATE_HZ 48000U
+#define UPSAMPLE_RATIO (SAMPLE_RATE_HZ / STARTUP_PCM_SAMPLE_RATE_HZ)
 #define CHANNELS 2U
 #define BITS_PER_SAMPLE 16U
 #define BYTES_PER_SAMPLE (BITS_PER_SAMPLE / 8U)
-#define FRAMES_PER_BLOCK 160U
+#define FRAMES_PER_BLOCK 960U
 #define BLOCK_SIZE (FRAMES_PER_BLOCK * CHANNELS * BYTES_PER_SAMPLE)
 #define BLOCK_COUNT 8U
 #define I2S_TIMEOUT_MS 2000U
@@ -48,6 +49,7 @@
 K_MEM_SLAB_DEFINE_STATIC(tx_slab, BLOCK_SIZE, BLOCK_COUNT, 4);
 
 static uint32_t pcm_frame_index;
+static uint32_t upsample_phase;
 
 static int da7212_write_direct(const struct device *i2c_dev, uint8_t reg, uint8_t val)
 {
@@ -104,7 +106,11 @@ static void fill_startup_pcm_block(int16_t *samples, size_t frames)
 		int16_t sample = 0;
 
 		if (!startup_pcm_done()) {
-			sample = startup_pcm[pcm_frame_index++];
+			sample = startup_pcm[pcm_frame_index];
+			if (++upsample_phase >= UPSAMPLE_RATIO) {
+				upsample_phase = 0;
+				pcm_frame_index++;
+			}
 		}
 
 		samples[(frame * CHANNELS) + 0] = sample;
@@ -150,7 +156,7 @@ int main(void)
 	const struct device *const i2c_dev = DEVICE_DT_GET(AUDIO_I2C);
 	struct audio_codec_cfg codec_cfg = {0};
 	struct i2s_config i2s_cfg = {0};
-	audio_property_value_t volume = {.vol = 48};
+	audio_property_value_t volume = {.vol = 57};
 	audio_property_value_t unmute = {.mute = false};
 	int ret;
 
