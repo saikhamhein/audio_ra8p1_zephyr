@@ -52,3 +52,5 @@ Current 48 kHz audio configuration:
 - Clock baseline was verified on scope CH3 with HAMEG HMO724 and live J-Link clock-register reads.
 
 Clock-chain details are in [doc/clock_chain_notes.md](doc/clock_chain_notes.md).
+The long-playback SSIE underflow root cause and fix are documented in
+[doc/usb_audio_long_playback_underflow.md](doc/usb_audio_long_playback_underflow.md).

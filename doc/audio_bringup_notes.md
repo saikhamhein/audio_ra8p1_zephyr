@@ -24,6 +24,8 @@ Long-duration USB playback update on 2026-06-25:
 - Long-playback root cause was an RA SSIE TX underflow: the SSIE TX/idle/error interrupts were priority 12, equal to USBHS, so USB work could delay the `TX_EMPTY` DTC reload long enough for the small SSIE FIFO to drain. Raising SSIE IRQ priority to 1 prevents that underflow while USBHS remains priority 12.
 - A 45-minute hardware soak with active PipeWire playback completed cleanly after the priority fix: `run=1`, `i2s_fail=0`, `qfull=0`, `alloc_fail=0`, `dropped=0`, `i2s_drop=0`; HAMEG HMO724 CH3 still measured MCLK at 6.143344 MHz at the final snapshot.
 
+Detailed root-cause notes are in [usb_audio_long_playback_underflow.md](usb_audio_long_playback_underflow.md).
+
 The J-Link runner can still return `Writing target memory failed` after it has compared or verified flash successfully. Treat that as harmless only when the log already shows the image contents match or verify completed successfully.
 
 ## Goal
