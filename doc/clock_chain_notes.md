@@ -146,8 +146,7 @@ SSIE CKDV ÷4 -> BCLK 1.536 MHz
 BCLK ÷32 -> WCLK/fs 48,000 Hz
 ```
 
-No USB audio feedback is needed for this fixed-rate path because USB and I2S
-are both configured for 48,000 Hz.
+This clock path is exact for local codec/I2S timing, but it is not locked to the USB host SOF clock. USB playback must therefore use asynchronous UAC2 feedback even though both sides nominally run at 48,000 Hz. The board overlay intentionally leaves `sof-synchronized` unset on the UAC2 clock source so Zephyr emits an explicit feedback endpoint for the OUT stream.
 
 ## DA7212 Codec PLL
 
@@ -172,3 +171,11 @@ fs = 48,000 Hz.
 The DA7212 PLL is enabled in `main.c` because MCLK is 128 x fs. The codec is
 configured for 48 kHz with `SR = 0x0B`, `DAI_CLK_MODE = 0x80`, and
 `PLL_CTRL = 0xD0` after the Zephyr DA7212 driver runs.
+
+## USB Feedback
+
+The UAC2 descriptor advertises a fixed 48 kHz clock source, but not a SOF-synchronized clock source. That distinction matters for long playback: a local -25 ppm to +25 ppm audio clock can still drift by several frames over tens of minutes relative to the host's USB clock. Without feedback, that drift eventually empties or overfills the I2S queue.
+
+`app/src/feedback.c` tracks measured I2S buffer occupancy from the shared slab pool. The feedback value is nominal 48 kHz plus a small correction based on distance from the 12-block prebuffer target. This avoids depending on UAC2 SOF callbacks, which were not delivered by the current RA UDC path during hardware tests.
+
+Long-playback validation also depends on interrupt priority: SSIE0 TX/RX/idle-error interrupts are configured at priority 1, above USBHS at priority 12, so the SSIE DTC reload from `TX_EMPTY` is not starved by USB processing. With SSIE still at priority 12, long playback reproduced as an SSIE TX underflow and repeated `i2s_write()` `-EIO` recovery loops while MCLK remained present.

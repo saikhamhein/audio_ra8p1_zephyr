@@ -1,8 +1,8 @@
 # EK-RA8P1 DA7212 Audio Bring-Up Notes
 
-These notes capture the current known-good Zephyr configuration for the Renesas EK-RA8P1 EVK with the on-board DA7212 codec. The baseline plays the embedded startup chime at boot and exposes a fixed-rate USB Audio Class 2 speaker at 48 kHz.
+These notes capture the current Zephyr configuration for the Renesas EK-RA8P1 EVK with the on-board DA7212 codec. The firmware plays the embedded startup chime at boot and exposes a USB Audio Class 2 speaker at 48 kHz.
 
-## Known-Good Baseline
+## Verified Clock Baseline
 
 Validated on 2026-06-25:
 
@@ -13,6 +13,16 @@ Validated on 2026-06-25:
 - HAMEG HMO724 CH3 measurement at 12 us span: 6.143849 MHz mean for the 6.144 MHz MCLK target.
 - J-Link register check: `PLL2CCR2 = 0x0445`, `GPTCKDIVCR = 0x01`, `GPTCKCR = 0x09`.
 - USB enumerates as `RA8P1 USB Speaker`.
+
+Long-duration USB playback update on 2026-06-25:
+
+- USB OUT now uses an asynchronous endpoint with explicit feedback.
+- The UAC2 clock source intentionally does not advertise `sof-synchronized`, because the codec/I2S clock is generated locally from PLL2/GPT/PWM rather than recovered from USB SOF.
+- `app/src/feedback.c` reports nominal 48 kHz feedback and applies a buffer-level correction around the 12-block I2S prebuffer target. The current implementation uses measured I2S slab ownership instead of SOF callbacks, because the RA UDC path did not deliver SOF callbacks to the UAC2 class during hardware tests.
+- Post-flash descriptor check showed interface alt 1 with async OUT endpoint `0x01` and explicit isochronous feedback endpoint `0x81`.
+- Post-flash HAMEG HMO724 CH3 measurement at 12 us span: 6.143918 MHz mean for the 6.144 MHz MCLK target.
+- Long-playback root cause was an RA SSIE TX underflow: the SSIE TX/idle/error interrupts were priority 12, equal to USBHS, so USB work could delay the `TX_EMPTY` DTC reload long enough for the small SSIE FIFO to drain. Raising SSIE IRQ priority to 1 prevents that underflow while USBHS remains priority 12.
+- A 45-minute hardware soak with active PipeWire playback completed cleanly after the priority fix: `run=1`, `i2s_fail=0`, `qfull=0`, `alloc_fail=0`, `dropped=0`, `i2s_drop=0`; HAMEG HMO724 CH3 still measured MCLK at 6.143344 MHz at the final snapshot.
 
 The J-Link runner can still return `Writing target memory failed` after it has compared or verified flash successfully. Treat that as harmless only when the log already shows the image contents match or verify completed successfully.
 
@@ -69,7 +79,7 @@ Important clock constraints and fixes:
 
 The overlay enables:
 
-- UAC2 fixed internal 48 kHz clock source.
+- UAC2 fixed internal 48 kHz clock source, advertised as asynchronous for explicit feedback.
 - `i2s0` on SSIE0 pins P403-P406.
 - `pwm2` on PD06 for MCLK generation.
 - A `pwm-clock` child at 6.144 MHz.
@@ -116,7 +126,11 @@ The app configures the codec as I2S target/slave and RA SSIE as I2S controller/m
 - Frame rate: 48 kHz
 - I2S block size: 480 stereo frames, 10 ms, 1920 bytes
 
-`app/src/feedback_dummy.c` is intentionally compiled instead of the old explicit-feedback controller. The current USB descriptor advertises a fixed 48 kHz clock, and the measured I2S clock now matches that rate closely enough that explicit USB feedback is not used.
+`app/src/feedback.c` is compiled for USB playback. The measured I2S clock is accurate, but it is still a separate clock domain from the USB host. Zephyr therefore advertises the OUT stream as asynchronous and adds an explicit feedback endpoint. The feedback callback returns Q10.14 at full speed or Q16.16 at high speed, starting at nominal 48 kHz and nudging the host rate from measured I2S buffer occupancy.
+
+The USB playback path uses 64 application I2S slabs and a 12-block target prebuffer. The RA SSIE driver TX queue remains 32 blocks deep, so the application slab pool is larger than the maximum driver queue ownership. Queue-full writes are treated as recoverable overruns instead of hardware faults.
+
+SSIE0 TX/RX/idle-error interrupts are priority 1 in the board overlay. USBHS remains priority 12. This lets the SSIE DTC reload path preempt USB handling and prevents the long-playback underflow observed when both interrupt groups used priority 12.
 
 ## Bring-Up Checklist
 
@@ -128,6 +142,8 @@ The app configures the codec as I2S target/slave and RA SSIE as I2S controller/m
 6. Confirm boot diagnostics report `PLL2CCR2 = 0x0445`, `GPTCKDIVCR = 0x01`, and `GPTCKCR = 0x09`.
 7. Confirm `SYSTEM_ACTIVE = 0x01` and `LINE_CTRL = 0xa8` after codec setup.
 8. Confirm the startup PCM chime plays once at boot and USB audio enumerates as `RA8P1 USB Speaker`.
+9. Confirm the USB descriptor exposes an asynchronous OUT endpoint plus explicit feedback endpoint for the speaker stream.
+10. Run a long-duration USB playback test. The 2026-06-25 priority-fix soak ran for 45 minutes with active host playback and zero I2S write failures, queue-full events, allocation failures, dropped bytes, or I2S drops.
 
 ## Known Tooling Notes
 

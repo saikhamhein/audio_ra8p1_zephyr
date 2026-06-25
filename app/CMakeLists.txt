@@ -5,5 +5,5 @@ project(codec_ra8p1_evk)
 
 include(${ZEPHYR_BASE}/samples/subsys/usb/common/common.cmake)
 
-# The verified 48 kHz clock chain is fixed-rate, so UAC2 feedback is unused.
-target_sources(app PRIVATE src/main.c src/feedback_dummy.c)
+# The codec/I2S clock is free-running, so USB OUT uses explicit feedback.
+target_sources(app PRIVATE src/main.c src/feedback.c src/debug_trace.c)
