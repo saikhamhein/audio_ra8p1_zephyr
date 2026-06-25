@@ -1,5 +1,6 @@
 #include <zephyr/kernel.h>
 #include <zephyr/audio/codec.h>
+#include <zephyr/drivers/clock_control.h>
 #include <zephyr/drivers/i2s.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/usb/usbd.h>
@@ -8,14 +9,20 @@
 #include <string.h>
 #include <errno.h>
 #include <sample_usbd.h>
+#include <soc.h>
 #include "feedback.h"
 #include "startup_pcm.h"
 
 #define I2S_CODEC_TX DT_ALIAS(i2s_codec_tx)
 #define AUDIO_CODEC DT_NODELABEL(audio_codec)
+#define AUDIO_CLOCK DT_NODELABEL(ssi_audio_clock)
 #define AUDIO_I2C DT_BUS(AUDIO_CODEC)
 #define DA7212_I2C_ADDR DT_REG_ADDR(AUDIO_CODEC)
 
+#define DA7212_PLL_STATUS 0x03
+#define DA7212_SR 0x22
+#define DA7212_PLL_CTRL 0x27
+#define DA7212_DAI_CLK_MODE 0x28
 #define DA7212_CP_CTRL 0x47
 #define DA7212_CP_VOL_THRESHOLD1 0x95
 #define DA7212_LINE_GAIN 0x4a
@@ -28,6 +35,8 @@
 #define UPSAMPLE_RATIO (SAMPLE_RATE_HZ / STARTUP_PCM_SAMPLE_RATE_HZ)
 #define CHANNELS 2U
 #define BITS_PER_SAMPLE 16U
+#define EXPECTED_MCLK_HZ 6144000U
+#define EXPECTED_BCLK_HZ (SAMPLE_RATE_HZ * CHANNELS * BITS_PER_SAMPLE)
 #define BYTES_PER_SAMPLE (BITS_PER_SAMPLE / 8U)
 #define BYTES_PER_SLOT (BYTES_PER_SAMPLE * CHANNELS)
 
@@ -69,6 +78,64 @@ static int da7212_write_direct(const struct device *i2c_dev, uint8_t reg,
 		printk("DA7212 write 0x%02x failed: %d\n", reg, ret);
 	}
 	return ret;
+}
+
+static int da7212_read_direct(const struct device *i2c_dev, uint8_t reg,
+			      uint8_t *val)
+{
+	int ret = i2c_reg_read_byte(i2c_dev, DA7212_I2C_ADDR, reg, val);
+
+	if (ret < 0) {
+		printk("DA7212 read 0x%02x failed: %d\n", reg, ret);
+	}
+	return ret;
+}
+
+static void dump_ra_clock_status(const struct device *audio_clk_dev)
+{
+	uint32_t audio_rate = 0U;
+	uint16_t pll2ccr2 = R_SYSTEM->PLL2CCR2;
+	int ret;
+
+	ret = clock_control_get_rate(audio_clk_dev, NULL, &audio_rate);
+	if (ret < 0) {
+		printk("Audio clock get_rate failed: %d\n", ret);
+	} else {
+		printk("Audio clock device rate: %u Hz\n", audio_rate);
+	}
+
+	printk("RA clocks: PLL2CCR2=0x%04x P=0x%x Q=0x%x R=0x%x "
+	       "GPTCKCR=0x%02x GPTCKDIVCR=0x%02x GTCLKCR=0x%08x\n",
+	       pll2ccr2, pll2ccr2 & 0x0fU, (pll2ccr2 >> 4) & 0x0fU,
+	       (pll2ccr2 >> 8) & 0x0fU, R_SYSTEM->GPTCKCR,
+	       R_SYSTEM->GPTCKDIVCR, R_GPT_GTCLK->GTCLKCR);
+	printk("Expected audio clocks: MCLK=%u Hz BCLK=%u Hz WCLK=%u Hz\n",
+	       EXPECTED_MCLK_HZ, EXPECTED_BCLK_HZ, SAMPLE_RATE_HZ);
+}
+
+static void dump_da7212_status(const struct device *i2c_dev)
+{
+	uint8_t pll_status = 0U;
+	uint8_t sr = 0U;
+	uint8_t dai_clk_mode = 0U;
+	uint8_t pll_ctrl = 0U;
+	uint8_t line_ctrl = 0U;
+	uint8_t system_active = 0U;
+
+	if (da7212_read_direct(i2c_dev, DA7212_PLL_STATUS, &pll_status) == 0 &&
+	    da7212_read_direct(i2c_dev, DA7212_SR, &sr) == 0 &&
+	    da7212_read_direct(i2c_dev, DA7212_DAI_CLK_MODE,
+			       &dai_clk_mode) == 0 &&
+	    da7212_read_direct(i2c_dev, DA7212_PLL_CTRL, &pll_ctrl) == 0 &&
+	    da7212_read_direct(i2c_dev, DA7212_LINE_CTRL, &line_ctrl) == 0 &&
+	    da7212_read_direct(i2c_dev, DA7212_SYSTEM_ACTIVE,
+			       &system_active) == 0) {
+		printk("DA7212 status: PLL_STATUS=0x%02x SR=0x%02x "
+		       "DAI_CLK_MODE=0x%02x PLL_CTRL=0x%02x "
+		       "LINE_CTRL=0x%02x SYSTEM_ACTIVE=0x%02x\n",
+		       pll_status, sr, dai_clk_mode, pll_ctrl, line_ctrl,
+		       system_active);
+	}
 }
 
 /* --- Startup chime --- */
@@ -278,6 +345,7 @@ int main(void)
 {
 	const struct device *const i2s_dev = DEVICE_DT_GET(I2S_CODEC_TX);
 	const struct device *const codec_dev = DEVICE_DT_GET(AUDIO_CODEC);
+	const struct device *const audio_clk_dev = DEVICE_DT_GET(AUDIO_CLOCK);
 	const struct device *const i2c_dev = DEVICE_DT_GET(AUDIO_I2C);
 	const struct device *const uac2_dev =
 		DEVICE_DT_GET(DT_NODELABEL(uac2_speaker));
@@ -292,10 +360,12 @@ int main(void)
 
 
 	if (!device_is_ready(i2s_dev) || !device_is_ready(codec_dev) ||
-	    !device_is_ready(i2c_dev)) {
+	    !device_is_ready(audio_clk_dev) || !device_is_ready(i2c_dev)) {
 		printk("Device not ready\n");
 		return 0;
 	}
+
+	dump_ra_clock_status(audio_clk_dev);
 
 	/* Configure DA7212 codec */
 	codec_cfg.dai_route = AUDIO_ROUTE_PLAYBACK;
@@ -320,6 +390,9 @@ int main(void)
 	(void)audio_codec_set_property(codec_dev, AUDIO_PROPERTY_OUTPUT_MUTE,
 				       AUDIO_CHANNEL_ALL, unmute);
 
+	da7212_write_direct(i2c_dev, DA7212_SR, 0x0b);
+	da7212_write_direct(i2c_dev, DA7212_DAI_CLK_MODE, 0x80);
+	da7212_write_direct(i2c_dev, DA7212_PLL_CTRL, 0xd0);
 	da7212_write_direct(i2c_dev, DA7212_CP_CTRL, 0xf9);
 	da7212_write_direct(i2c_dev, DA7212_LINE_GAIN, 0x3f);
 	da7212_write_direct(i2c_dev, DA7212_LINE_CTRL, 0xa8);
@@ -328,6 +401,7 @@ int main(void)
 	da7212_write_direct(i2c_dev, DA7212_SYSTEM_STATUS, 0x00);
 	da7212_write_direct(i2c_dev, DA7212_SYSTEM_ACTIVE, 0x01);
 	k_sleep(K_MSEC(20));
+	dump_da7212_status(i2c_dev);
 
 	/* Configure I2S ONCE — shared between chime and USB.
 	 * Never reconfigure to avoid BCLK/WCLK glitch to DA7212.

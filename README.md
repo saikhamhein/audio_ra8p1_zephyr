@@ -41,3 +41,13 @@ The J-Link runner may report a final `Writing target memory failed` after erase,
 ## Audio Bring-Up Notes
 
 See [doc/audio_bringup_notes.md](doc/audio_bringup_notes.md) for EK-RA8P1 DA7212 clock, I2S, codec, and output-path bring-up notes.
+
+Current known-good baseline:
+
+- Playback rate: 48,000 Hz.
+- MCLK on PD06: 6.144 MHz from PLL2Q/GPT/PWM.
+- BCLK on P403: 1.536 MHz for stereo 16-bit I2S.
+- WCLK/LRCLK on P404: 48.000 kHz.
+- Verified on scope CH3 with HAMEG HMO724 and live J-Link clock-register reads.
+
+Clock-chain details are in [doc/clock_chain_notes.md](doc/clock_chain_notes.md).
